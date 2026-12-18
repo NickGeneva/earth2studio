@@ -438,6 +438,34 @@ def test_noaa_gts_call_mock_sounding_levels(decoded_batches):
     assert [row["level_cat"] for row in mass] == [1, None]
 
 
+@pytest.mark.parametrize(
+    "error,decoded",
+    [("Invalid IA5 byte 0x00", True), ("BUFR decode read 37 bits beyond", False)],
+)
+def test_noaa_gts_call_mock_ia5(decoded_batches, monkeypatch, error, decoded):
+    path = decoded_batches(
+        307080, [report(B001001=10, B001002=393, B010004=1e5, B012101=280.0)]
+    )
+    opened = module.earth2bufr.open_bufr
+    calls = []
+
+    def strict_ia5(selected, strict):
+        calls.append(strict)
+        if strict:
+            raise ValueError(f"Source BUFR message 0: {error} in strict mode")
+        return opened(selected, strict=True)
+
+    monkeypatch.setattr(module.earth2bufr, "open_bufr", strict_ia5)
+    if decoded:
+        rows = NOAAGTSObsConv(errors="raise")._decode(path)
+        assert calls == [True, False]
+        assert [row["station"] for row in rows] == ["10393"]
+    else:
+        with pytest.raises(ValueError, match="beyond"):
+            NOAAGTSObsConv(errors="raise")._decode(path)
+        assert calls == [True]
+
+
 def test_noaa_gts_call_mock_receipts(tmp_path, monkeypatch):
     monkeypatch.setenv("EARTH2STUDIO_DATA_CACHE", str(tmp_path))
     later = TIME + timedelta(days=1)
