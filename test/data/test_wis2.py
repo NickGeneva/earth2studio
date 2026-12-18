@@ -822,3 +822,71 @@ async def test_wis2_cancel_drains_decoder(replay, monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
     assert not cache.exists()
+
+
+def test_wis2_merges_gateway_copies_keeping_earliest(replay):
+    # The same SYNOP from its publisher and, later, a GTS gateway bulletin
+    native = _notice("native", -20, "native-report")
+    gateway = _notice("gateway", -5, "gts-bulletin")
+    replay.routes[native["links"][0]["href"]] = _surface(288)
+    replay.routes[gateway["links"][0]["href"]] = _surface(288.5)
+    replay.routes[WIS2ObsConv.BASE_URL] = _page([native, gateway])
+    frame = WIS2ObsConv(cache=False, verbose=False)(TIME, ["t", "u"])
+    assert frame["observation_t"].dropna().tolist() == [288]
+    assert frame["observation_u"].notna().sum() == 1
+    # A different report of the same station is not a copy
+    later = _notice("later", -5, "gts-bulletin")
+    payload = json.loads(_surface(290))
+    payload[0][1] = [
+        (c, {4004: 11, 4005: 50}.get(c, v)) for c, v in payload[0][1]
+    ]  # 11:50, ten minutes before the other report
+    replay.routes[later["links"][0]["href"]] = json.dumps(payload).encode()
+    replay.routes[WIS2ObsConv.BASE_URL] = _page([native, later])
+    source = WIS2ObsConv(
+        cache=False, verbose=False, time_tolerance=(timedelta(hours=-1), timedelta(0))
+    )
+    assert sorted(source(TIME, "t")["observation_t"].tolist()) == [288, 290]
+
+
+def test_wis2_skips_non_bufr_and_mesonet_notices():
+    def notice(topic, **link):
+        return {
+            "properties": {"topic": f"origin/a/wis2/{topic}", "pubtime": "x"},
+            "links": [{"rel": "canonical", "href": "https://p.test/a", **link}],
+        }
+
+    synop = "data/core/weather/surface-based-observations/synop"
+    assert mod._bufr_notice(notice("x/" + synop))
+    assert mod._bufr_notice(notice("x/" + synop, type="application/octet-stream"))
+    assert mod._bufr_notice(notice("x/" + synop, type="application/bufr"))
+    assert not mod._bufr_notice(notice("ca-eccc-msc/x", type="application/xml"))
+    assert not mod._bufr_notice(notice("x/y", href="https://http.codes/204"))
+    embedded = notice("x/y", type="application/xml")
+    embedded["properties"]["content"] = {"encoding": "base64", "value": "QlVGUg=="}
+    assert mod._bufr_notice(embedded)
+    mesonet = notice("us-noaa-synoptic/" + synop, type="application/bufr")
+    assert not WIS2Synop()._accept(mesonet)
+    assert WIS2Synop(include_mesonet=True)._accept(mesonet)
+    assert WIS2Synop()._accept(notice("fr-meteofrance/" + synop))
+
+
+def test_wis2_index_pages_long_windows_in_chunks(monkeypatch):
+    calls = []
+
+    async def records(self, client, lower, upper):
+        calls.append((lower, upper))
+        return [{"id": str(lower)}]
+
+    monkeypatch.setattr(mod._WIS2Base, "_records", records)
+    source = WIS2ObsConv(verbose=False)
+    lower = pd.Timestamp(TIME)
+    upper = lower + pd.Timedelta(minutes=150)
+    found = asyncio.run(source._index(None, lower, upper))
+    assert len(found) == len(calls) == 3
+    calls.sort()
+    assert calls[0][0] == lower and calls[-1][1] == upper
+    for (_, end), (start, _) in zip(calls, calls[1:]):
+        assert start - end == pd.Timedelta(microseconds=1)
+    calls.clear()
+    asyncio.run(source._index(None, lower, lower + pd.Timedelta(minutes=30)))
+    assert calls == [(lower, lower + pd.Timedelta(minutes=30))]
