@@ -522,7 +522,9 @@ def _subset(
     station_elev = _valid(header.get("station_elev"), -500, 9000)
     report = dict(
         report_time=report_time,
-        cycle_time=(report_time - pd.Timedelta(hours=3)).ceil("6h"),
+        # NCEP dump windows are [cycle - 3 h, cycle + 3 h): a report at the
+        # window boundary belongs to the later cycle, as in GDAS/NNJA PrepBUFR.
+        cycle_time=(report_time + pd.Timedelta(hours=3)).floor("6h"),
         report_lat=_valid(header.get("lat"), -90, 90),
         report_lon=report_lon % 360 if report_lon is not None else None,
         station=_station(header),

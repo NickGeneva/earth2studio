@@ -117,7 +117,8 @@ def test_surface_pressure_height_and_primary_observations():
     assert pressure["observation_pres"] == wind["pres"] == 99000
     assert wind["observation_u"] == pytest.approx(5)
     assert "observation_u" not in mass and "observation_t" not in wind
-    assert mass["cycle_time"] == pd.Timestamp("2026-11-30 12:00")
+    # 15Z opens the 18Z dump window [15Z, 21Z), as in NCEP PrepBUFR
+    assert mass["cycle_time"] == pd.Timestamp("2026-11-30 18:00")
     assert mass["station"] == "12345"
     assert mass["pressure_quality"] is None
     assert pressure["pressure_quality"] == mass["quality_q"] == wind["quality_u"] == 2
@@ -127,6 +128,21 @@ def test_surface_pressure_height_and_primary_observations():
     )
     assert "observation_q" not in missing_pressure[0]
     assert "observation_pres" not in missing_pressure[0]
+
+
+@pytest.mark.parametrize(
+    "hour, minute, cycle",
+    [(2, 59, "00:00"), (3, 0, "06:00"), (8, 59, "06:00"), (9, 0, "12:00")],
+)
+def test_cycle_time_follows_ncep_dump_window(hour, minute, cycle):
+    # GDAS/NNJA cycle C holds reports in [C - 3 h, C + 3 h)
+    entries = [
+        (c, hour if c == 4004 else minute if c == 4005 else v) for c, v in _HEADER
+    ] + [(10004, 99000), (12101, 290)]
+    rows = _subset({307080}, entries)
+    assert rows and all(
+        r["cycle_time"] == pd.Timestamp(f"2026-11-30 {cycle}") for r in rows
+    )
 
 
 def test_nested_temp_retains_level_drift_and_time():
