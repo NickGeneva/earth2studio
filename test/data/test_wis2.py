@@ -868,6 +868,13 @@ def test_wis2_skips_non_bufr_and_mesonet_notices():
     assert not WIS2Synop()._accept(mesonet)
     assert WIS2Synop(include_mesonet=True)._accept(mesonet)
     assert WIS2Synop()._accept(notice("fr-meteofrance/" + synop))
+    gts = notice("de-dwd-gts-to-wis2/data/recommended/I/S/M/D/01/EDZW")
+    gts["properties"]["gts"] = {"ttaaii": "ISMD01"}
+    assert not WIS2Synop()._accept(gts)
+    gts["properties"]["topic"] = gts["properties"]["topic"].replace(
+        "recommended", "core"
+    )
+    assert WIS2Synop()._accept(gts)
 
 
 def test_wis2_index_pages_long_windows_in_chunks(monkeypatch):

@@ -1027,8 +1027,12 @@ class _WIS2Base(ABC):
 
     def _accept(self, notice: dict[str, Any]) -> bool:
         """Family selection, minus payloads that cannot be BUFR and mesonets."""
+        topic = notice["properties"].get("topic", "")
         return (
             _bufr_notice(notice)
+            # GTS gateways serve recommended (WMO Res. 40) bulletins only to
+            # registered users: 80k notices of 03-12Z answered 401
+            and not ("-gts-to-wis2/" in topic and "/data/recommended/" in topic)
             and (self.include_mesonet or _centre(notice) not in _MESONET_CENTRES)
             and self._accept_notice(notice)
         )
