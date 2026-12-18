@@ -688,8 +688,33 @@ def _deduplicate(
     heights or positions, which converted bulletins encode with less precision.
     Rows of one product (``origin``, its data_id) are never merged: repeated
     levels within a report, and versions selected for different request times,
-    stay.
+    stay. A sounding is thinned per product, so copies keep different levels;
+    each sounding is therefore taken whole from the product holding the most
+    levels (the earliest-published on ties).
     """
+    if "class" in table.column_names:
+        sounding = table["class"].to_pandas().astype(str).eq("ADPUPA").to_numpy()
+        if sounding.any():
+            report = table.select(["station", "type", "report_time"]).to_pandas()
+            report = report[sounding]
+            report["origin"] = origin[sounding]
+            report["published"] = published[sounding]
+            size = report.groupby(list(report.columns[:4]), dropna=False).agg(
+                n=("published", "size"), published=("published", "min")
+            )
+            size = size.reset_index().sort_values(
+                ["n", "published", "origin"], ascending=[False, True, True]
+            )
+            best = size.drop_duplicates(["station", "type", "report_time"])
+            chosen = report.reset_index().merge(
+                best[["station", "type", "report_time", "origin"]], how="inner"
+            )["index"]
+            drop = sounding.copy()
+            drop[chosen.to_numpy()] = False
+            if drop.any():
+                keep_rows = np.flatnonzero(~drop)
+                table = table.take(pa.array(keep_rows))
+                published, origin = published[keep_rows], origin[keep_rows]
     columns = ["station", "type", "report_time", "time", "pres"]
     keys = table.select(columns).to_pandas()
     keys["pres"] = keys["pres"].round(-1)

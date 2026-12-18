@@ -940,3 +940,38 @@ def test_high_resolution_sounding_is_thinned_like_prepbufr():
     # Ordinary soundings are untouched
     short = _subset({309052}, _HEADER + level(85000, 0) + level(50000, 0))
     assert len(short) == 2
+
+
+def test_sounding_copies_are_not_merged_across_thinnings():
+    # Two products of one ascent, thinned to different levels, and a SYNOP
+    def rows(cls, kind, station, pres, t):
+        n = len(pres)
+        return {
+            "station": [station] * n,
+            "type": [kind] * n,
+            "class": [cls] * n,
+            "report_time": [pd.Timestamp("2026-01-01T11:00")] * n,
+            "time": [pd.Timestamp("2026-01-01T11:00")] * n,
+            "pres": pres,
+            "observation_t": [t] * n,
+        }
+
+    parts = [
+        rows("ADPUPA", 120, "10393", [90000.0, 70000.0, 50000.0], 250.0),
+        rows("ADPUPA", 120, "10393", [95000.0, 80000.0, 60000.0, 40000.0], 251.0),
+        rows("ADPSFC", 181, "10393", [99000.0], 280.0),
+    ]
+    table = pa.concat_tables([pa.table(p) for p in parts])
+    published = np.array([1, 1, 1, 2, 2, 2, 2, 1])
+    origin = np.array([0, 0, 0, 1, 1, 1, 1, 0])
+    kept = mod._deduplicate(table, published, origin).to_pandas()
+    sonde = kept[kept["type"] == 120]
+    assert sorted(sonde["pres"]) == [40000.0, 60000.0, 80000.0, 95000.0]
+    assert (kept["type"] == 181).sum() == 1
+    # Equal sizes: the earliest-published product wins
+    late = rows("ADPUPA", 120, "10393", [85000.0, 65000.0, 45000.0], 252.0)
+    table = pa.concat_tables([pa.table(parts[0]), pa.table(late)])
+    kept = mod._deduplicate(
+        table, np.array([3, 3, 3, 5, 5, 5]), np.array([0, 0, 0, 1, 1, 1])
+    )
+    assert kept["observation_t"].to_pylist() == [250.0] * 3
