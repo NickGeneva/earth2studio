@@ -466,6 +466,19 @@ def test_noaa_gts_call_mock_ia5(decoded_batches, monkeypatch, error, decoded):
         assert calls == [True]
 
 
+def test_noaa_gts_call_mock_marine_elevation(decoded_batches):
+    path = decoded_batches(
+        315009,
+        [report(B001087=6200086.0, B010004=101000.0, B012101=285.0, B011003=3.0)],
+    )
+    rows = NOAAGTSObsConv(errors="raise")._decode(path)
+    mass = next(row for row in rows if row["type"] == 180)
+    wind = next(row for row in rows if row["type"] == 280)
+    # Without a reported platform height, marine reports sit at sea level
+    assert mass["station_elev"] == wind["station_elev"] == mass["elev"] == 0.0
+    assert wind["elev"] is None
+
+
 def test_noaa_gts_call_mock_receipts(tmp_path, monkeypatch):
     monkeypatch.setenv("EARTH2STUDIO_DATA_CACHE", str(tmp_path))
     later = TIME + timedelta(days=1)

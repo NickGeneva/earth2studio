@@ -926,6 +926,10 @@ def _subset(
         and header.get("number") is not None
     ):
         station = f"{int(header['block']):02d}{int(header['number']):03d}"
+    station_elev = header.get("station_elev")
+    if family == "SFCSHP" and station_elev is None:
+        # Ships and buoys rarely report a platform height; PrepBUFR uses sea level
+        station_elev = 0.0
     rows = []
     for level in levels:
         lat, lon = level.get("lat", header.get("lat")), level.get(
@@ -941,7 +945,7 @@ def _subset(
         height = level.get("elev")
         if kind == "surface":
             # Standard-pressure geopotential pairs are not measurement heights.
-            height = header.get("station_elev")
+            height = station_elev
         if kind == "aircraft":
             height = level.get("altitude", level.get("geometric_altitude"))
             # Generic 007002 height is not necessarily pressure altitude.
@@ -971,7 +975,7 @@ def _subset(
             report_lat=header.get("lat"),
             report_lon=header["lon"] % 360 if header.get("lon") is not None else None,
             station=str(station) if station is not None else None,
-            station_elev=header.get("station_elev"),
+            station_elev=station_elev,
             # Quality marks of 2 (not checked), as unchecked NNJA reports
             pressure_quality=_NOT_CHECKED if pressure is not None else None,
         )
