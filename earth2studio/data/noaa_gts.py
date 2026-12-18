@@ -681,29 +681,44 @@ class NOAAGTSObsConv:
                         selected = Path(directory) / "message.bufr"
                         stream.seek(message.offset)
                         selected.write_bytes(stream.read(message.size_bytes))
-                        with earth2bufr.open_bufr(selected, strict=True) as bufr:
-                            for batch in bufr.iter_batches(
-                                fixed_replication="structural"
-                            ):
-                                for subset in range(batch.num_rows):
-                                    try:
-                                        entries = [
-                                            entry
-                                            for index, field in enumerate(batch.schema)
-                                            for entry in _entries(
-                                                field.name, batch.column(index)[subset]
-                                            )
-                                        ]
-                                        rows.extend(_subset(templates, entries))
-                                    except Exception as exc:
-                                        self._failure(
-                                            f"{path}, subset {subset}: {exc}", exc
+                        for batch in _batches(selected):
+                            for subset in range(batch.num_rows):
+                                try:
+                                    entries = [
+                                        entry
+                                        for index, field in enumerate(batch.schema)
+                                        for entry in _entries(
+                                            field.name, batch.column(index)[subset]
                                         )
+                                    ]
+                                    rows.extend(_subset(templates, entries))
+                                except Exception as exc:
+                                    self._failure(
+                                        f"{path}, subset {subset}: {exc}", exc
+                                    )
                 except Exception as exc:
                     self._failure(
                         f"{path}, message {message.source_message_index}: {exc}", exc
                     )
         return rows
+
+
+def _batches(path: Path) -> list[pa.RecordBatch]:
+    """Decode one message strictly, tolerating only non-printable IA5 text.
+
+    Many national SYNOP/TEMP encoders pad character fields (e.g. station names)
+    with NUL or Latin-1 bytes, which strict decoding rejects for the whole
+    message. Those messages are decoded again without the IA5 check; other
+    strict failures (unknown descriptors, reads past Section 4) still raise.
+    """
+    try:
+        with earth2bufr.open_bufr(path, strict=True) as bufr:
+            return list(bufr.iter_batches(fixed_replication="structural"))
+    except Exception as exc:
+        if "IA5" not in str(exc):
+            raise
+    with earth2bufr.open_bufr(path, strict=False) as bufr:
+        return list(bufr.iter_batches(fixed_replication="structural"))
 
 
 def _decode_worker(path: str) -> tuple[list[dict[str, Any]], list[str]]:
@@ -786,7 +801,7 @@ def _entries(name: str, scalar: pa.Scalar) -> Iterator[tuple[int, Any]]:
         if code in _FIELDS or code == 7007:
             value = scalar.as_py()
             if isinstance(value, str):
-                value = value.strip() or None
+                value = value.replace("\x00", " ").strip() or None
             elif code in (1005, 1006, 1008, 1011, 1087) and value is not None:
                 value = str(int(value))
             yield code, value
