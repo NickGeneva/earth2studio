@@ -493,6 +493,43 @@ def _report_levels(
     return header, levels
 
 
+# NCEP PrepBUFR holds at most 255 levels of a radiosonde report (the 2026-12-18
+# 06Z GDAS dump: median 253), while WIS2 BUFR TEMP carries every 1-2 s sample
+# (median 4,300 levels), which HealDA never saw at that density.
+_MAX_SOUNDING_LEVELS = 255
+# Extended vertical sounding significance (008042) bits kept when thinning:
+# surface, standard level, tropopause and maximum wind.
+_KEEP_SIGNIFICANCE = (1 << 17) | (1 << 16) | (1 << 15) | (1 << 14)
+
+
+def _thin_sounding(levels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Thin a high-resolution sounding to at most ``_MAX_SOUNDING_LEVELS``.
+
+    Keeps surface, standard, tropopause and maximum-wind levels, and fills the
+    rest with levels nearest an even grid in log pressure.
+    """
+    if len(levels) <= _MAX_SOUNDING_LEVELS:
+        return levels
+    keep = {
+        i
+        for i, level in enumerate(levels)
+        if int(_valid(level.get("significance"), 0, (1 << 18) - 2) or 0)
+        & _KEEP_SIGNIFICANCE
+    }
+    pressure = np.array(
+        [_valid(level.get("pres"), 1, 120000) or np.nan for level in levels]
+    )
+    valid = np.flatnonzero(np.isfinite(pressure))
+    room = _MAX_SOUNDING_LEVELS - len(keep)
+    if room > 0 and valid.size:
+        logp = np.log(pressure[valid])
+        grid = np.linspace(logp.max(), logp.min(), room)
+        order = np.argsort(logp)
+        nearest = np.searchsorted(logp[order], grid).clip(0, valid.size - 1)
+        keep.update(valid[order][nearest].tolist())
+    return [levels[i] for i in sorted(keep)]
+
+
 def _level_coords(
     level: dict[str, Any], report: dict[str, Any], kind: str
 ) -> dict[str, Any] | None:
@@ -537,6 +574,8 @@ def _subset(
     """Normalize a report, then emit separate NNJA mass/wind rows for each level."""
     family, types, kind = _classification(templates)
     header, levels = _report_levels(entries, kind)
+    if kind == "sounding":
+        levels = _thin_sounding(levels)
     if not any(
         level.get(k) is not None
         for level in levels

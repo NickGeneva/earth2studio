@@ -912,3 +912,24 @@ def test_wis2_elements_beside_qualified_template(tmp_path):
     assert mod._qualified(4025, 35) and mod._qualified(103000, 35)
     assert not mod._qualified(4025, 45) and not mod._qualified(203014, 28)
     assert not mod._qualified(307092, 31)
+
+
+def test_high_resolution_sounding_is_thinned_like_prepbufr():
+    def level(p, sig):
+        return [(8042, sig), (7004, p), (10009, 1000), (12101, 250)]
+
+    pressures = np.linspace(100000, 1000, 2000).round()
+    entries = list(_HEADER)
+    for i, p in enumerate(pressures):
+        sig = (1 << 17) if i == 0 else (1 << 16) if p == 50000 else 0
+        entries += level(p, sig)
+    entries += level(50000, 1 << 16)  # standard level off the even grid
+    rows = _subset({309052}, entries)
+    mass = [r for r in rows if r["type"] == 120]
+    assert len(mass) <= mod._MAX_SOUNDING_LEVELS
+    kept = {r["pres"] for r in mass}
+    assert {100000, 1000, 50000} <= kept
+    assert any(r["level_cat"] == 0 for r in mass)
+    # Ordinary soundings are untouched
+    short = _subset({309052}, _HEADER + level(85000, 0) + level(50000, 0))
+    assert len(short) == 2
