@@ -172,7 +172,7 @@ def test_noaa_gts_call_mock(tmp_path, monkeypatch, decoded_batches, layout, cach
                     ),
                     dict(
                         B004086=1800,
-                        B008042=0,
+                        B008042=1 << 13,
                         B007004=80000.0,
                         B012101=temperature - 20,
                         B013001=0.003,
@@ -408,6 +408,34 @@ def test_noaa_gts_call_mock_surface_conventions(decoded_batches):
     vapor = 610.78 * np.exp(17.269 * (283.15 - 273.16) / (283.15 - 35.86))
     assert mass["observation_q"] == pytest.approx(0.622 * vapor / (1e5 - 0.378 * vapor))
     assert wind["observation_v"] == pytest.approx(4.0)
+
+
+def test_noaa_gts_call_mock_sounding_levels(decoded_batches):
+    level = dict(B010009=1500.0, B012101=280.0, B011001=270.0, B011002=10.0)
+    path = decoded_batches(
+        309052,
+        [
+            report(
+                B001001=10,
+                B001002=393,
+                levels=[
+                    dict(B008042=1 << 16, B007004=85000.0, **level),
+                    # High-resolution samples without significance are thinned
+                    dict(B008042=0, B007004=84900.0, **level),
+                    dict(B008042=1 << 13, B007004=84000.0, **level),
+                ],
+            )
+        ],
+    )
+    rows = NOAAGTSObsConv(errors="raise")._decode(path)
+    assert sorted({row["pres"] for row in rows}) == [84000.0, 85000.0]
+    mass = [row for row in rows if row["type"] == 120]
+    wind = [row for row in rows if row["type"] == 220]
+    assert len(mass) == len(wind) == 2
+    # Radiosonde mass levels keep their height, winds have none (PrepBUFR)
+    assert all(row["elev"] == 1500.0 for row in mass)
+    assert all(row["elev"] is None for row in wind)
+    assert [row["level_cat"] for row in mass] == [1, None]
 
 
 def test_noaa_gts_call_mock_receipts(tmp_path, monkeypatch):

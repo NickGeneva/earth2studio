@@ -183,9 +183,10 @@ class NOAAGTSObsConv:
     aircraft and profiler BUFR templates. Uses the GDAS/NNJA schema as
     :class:`NNJAObsConv` with ``original_event=True`` fills it: temperature is
     sensible, not virtual; quality marks are 2 (not checked); ``cycle_time`` is
-    the 6-hourly PrepBUFR cycle whose (-3 h, +3 h] window holds the report; and
-    surface wind rows carry no ``elev``, as in GDAS PrepBUFR. Profiler rows have
-    no NCEP report type.
+    the 6-hourly PrepBUFR cycle whose (-3 h, +3 h] window holds the report;
+    soundings keep levels with a vertical significance; and surface and sounding
+    wind rows carry no ``elev``, as in GDAS PrepBUFR. Profiler rows have no NCEP
+    report type.
 
     Note
     ----
@@ -893,6 +894,10 @@ def _subset(
         levels = [header.copy()]
     else:
         levels = [g for g in levels if any(k in g for k in ("t", "speed", "u", "v"))]
+    if kind == "sounding":
+        # High-resolution BUFR TEMP carries every 1-2 s sample (thousands of levels)
+        # with no vertical significance; PrepBUFR keeps the flagged levels only.
+        levels = [g for g in levels if g.get("significance") != 0]
     parts: list[Any] = [
         header.get(k) for k in ("year", "month", "day", "hour", "minute")
     ]
@@ -976,9 +981,9 @@ def _subset(
             if kind == "profiler" and "t" in variables:
                 continue
             row = dict(common, type=typ)
-            if kind == "surface" and "u" in variables:
-                # GDAS surface winds (280/281) carry no ZOB; consumers place them
-                # at station elevation + 10 m themselves.
+            if kind in ("surface", "sounding") and "u" in variables:
+                # PrepBUFR surface (280/281) and radiosonde (220) winds carry no ZOB
+                # on pressure levels; consumers derive the height themselves.
                 row["elev"] = None
             for v in variables:
                 if values.get(v) is not None and np.isfinite(values[v]):
