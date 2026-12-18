@@ -75,9 +75,11 @@ except ImportError:
     OptionalDependencyFailure("data")
     earth2bufr = None  # type: ignore[assignment]
 
-# WMO Table B semantics, independent of decoder display names. In particular,
-# 010051 (MSLP) is deliberately absent: it is never station/level pressure.
+# WMO Table B semantics, independent of decoder display names. 010051 (MSLP) is
+# kept apart as ``mslp``: it is never land station/level pressure, but is the
+# pressure of a ship or buoy at sea level (see ``_subset``).
 _FIELDS = {
+    10051: "mslp",
     12001: "t",
     12101: "t",
     12003: "td",
@@ -348,6 +350,17 @@ def _classification(templates: set[int]) -> tuple[str, tuple[int | None, int], s
     return matches[0]
 
 
+def _standard_pressure(altitude: float) -> float:
+    """ICAO standard-atmosphere pressure (Pa) of a pressure altitude (m).
+
+    AMDAR reports flight level, a pressure altitude; NCEP derives aircraft POB
+    the same way.
+    """
+    if altitude <= 11000:
+        return 101325.0 * (1 - 2.25577e-5 * altitude) ** 5.25588
+    return 22632.06 * math.exp(-(altitude - 11000) / 6341.62)
+
+
 def _valid(value: Any, lower: float, upper: float) -> float | None:
     """Return finite numeric data within inclusive physical limits."""
     if (
@@ -480,6 +493,9 @@ def _level_coords(
         height = report["station_elev"]
     elif kind == "aircraft":
         height = _valid(level.get("geometric_altitude"), -500, 32000)
+        if pressure is None and height is not None:
+            # HealDA, like GSI, needs a pressure coordinate for every report
+            pressure = _standard_pressure(height)
     significance = int(_valid(level.get("significance"), 0, (1 << 18) - 2) or 0)
     surface = kind == "surface" or (
         kind == "sounding" and bool(significance & (1 << 17))
@@ -520,6 +536,13 @@ def _subset(
     ) + pd.Timedelta(seconds=_valid(header.get("second"), 0, 60) or 0)
     report_lon = _valid(header.get("lon"), -180, 360)
     station_elev = _valid(header.get("station_elev"), -500, 9000)
+    if family == "SFCSHP":
+        # Ships and buoys sit at sea level: NCEP SFCSHP reports carry ELV 0 and
+        # take sea-level pressure as POB when no station pressure is reported.
+        if station_elev is None:
+            station_elev = 0.0
+        if header.get("pres") is None:
+            header["pres"] = _valid(header.get("mslp"), 85000, 110000)
     report = dict(
         report_time=report_time,
         # NCEP dump windows are [cycle - 3 h, cycle + 3 h): a report at the

@@ -145,6 +145,23 @@ def test_cycle_time_follows_ncep_dump_window(hour, minute, cycle):
     )
 
 
+def test_marine_sea_level_pressure_and_elevation():
+    header = [(c, v) for c, v in _HEADER if c != 7030]
+    entries = header + [(10051, 101200), (12101, 285), (11001, 180), (11002, 7)]
+    mass, wind = _subset({308009}, entries)
+    assert (mass["type"], wind["type"]) == (180, 280)
+    # Sea-level pressure is a ship's POB and the station sits at ELV 0
+    assert mass["pres"] == wind["pres"] == 101200
+    assert mass["observation_pres"] == 101200 and mass["pressure_quality"] == 2
+    assert mass["station_elev"] == mass["elev"] == 0
+    # Reported station pressure wins over sea-level pressure
+    rows = _subset({308009}, entries + [(10004, 100900)])
+    assert {r["pres"] for r in rows} == {100900}
+    # Land stations never take sea-level pressure as station pressure
+    land = _subset({307080}, _HEADER + [(10051, 101200), (12101, 285)])
+    assert all(r["pres"] is None for r in land)
+
+
 def test_nested_temp_retains_level_drift_and_time():
     scalar = pa.scalar(
         {
@@ -215,7 +232,10 @@ def test_qualified_aircraft_and_profiler_only(tmp_path):
         {311001}, _HEADER + [(7002, 9000), (12001, 240), (11001, 270), (11002, 40)]
     )
     assert [r["type"] for r in aircraft] == [131, 231]
-    assert all(r["pres"] is None and r["pressure_quality"] is None for r in aircraft)
+    # Flight level is a pressure altitude: POB from the ICAO standard atmosphere
+    assert all(r["pres"] == pytest.approx(30742, abs=5) for r in aircraft)
+    assert all(r["pressure_quality"] == 2 for r in aircraft)
+    assert all("observation_pres" not in r for r in aircraft)
     entries = _HEADER + [(2003, 6), (7007, 150), (11001, 90), (11002, 5)]
     profiler = _subset({321022}, entries)
     assert len(profiler) == 1 and profiler[0]["type"] == 223
@@ -741,7 +761,9 @@ def test_wis2_real_table_version_and_buoy_heights(tmp_path):
     assert temperature["elev"] == 2.5
     assert temperature["pressure_quality"] is None
     assert pressure["observation_pres"] == 101100
-    assert pressure["elev"] is None and pressure["pressure_quality"] == 2
+    # No barometer height: the buoy's sea-level station elevation (HealDA drops
+    # rows without a height)
+    assert pressure["elev"] == 0 and pressure["pressure_quality"] == 2
     assert wind["observation_u"] == pytest.approx(3.4)
     assert wind["elev"] == 4.5
 
