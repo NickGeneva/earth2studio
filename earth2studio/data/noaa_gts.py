@@ -180,8 +180,12 @@ class NOAAGTSObsConv:
     Notes
     -----
     Decodes with Earth2BUFR (``data`` extra). Supports surface, marine, sounding,
-    aircraft and profiler BUFR templates. Uses the GDAS/NNJA schema with null QC
-    and cycle fields; temperature is sensible, not virtual.
+    aircraft and profiler BUFR templates. Uses the GDAS/NNJA schema as
+    :class:`NNJAObsConv` with ``original_event=True`` fills it: temperature is
+    sensible, not virtual; quality marks are 2 (not checked); ``cycle_time`` is
+    the 6-hourly PrepBUFR cycle whose (-3 h, +3 h] window holds the report; and
+    surface wind rows carry no ``elev``, as in GDAS PrepBUFR. Profiler rows have
+    no NCEP report type.
 
     Note
     ----
@@ -714,6 +718,9 @@ def _digest(path: str | Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+# PrepBUFR quality mark of observations that were not quality checked.
+_NOT_CHECKED = 2
+
 # WMO descriptor semantics, independent of display names.
 _FIELDS = {
     12001: "t",
@@ -803,10 +810,14 @@ def _classification(
         family, types, kind = "ADPSFC", (181, 281), "surface"
     elif templates & {308009, 315008, 315009}:
         family, types, kind = "SFCSHP", (180, 280), "surface"
-    elif templates & {309052, 309056, 309057}:
+    elif 309056 in templates:
+        # TEMP DROP: NCEP dropsonde report types
+        family, types, kind = "ADPUPA", (132, 232), "sounding"
+    elif templates & {309052, 309057}:
         family, types, kind = "ADPUPA", (120, 220), "sounding"
     elif templates & {311001, 311008, 311009, 311010}:
-        family, types, kind = "AIRCFT", (None, None), "aircraft"
+        # BUFR aircraft on the GTS are AMDAR: NCEP report types 131/231
+        family, types, kind = "AIRCFT", (131, 231), "aircraft"
     elif 321022 in templates or {7007, 11001, 11002, 2003} <= templates:
         family, types, kind = "PROFLR", (None, None), "profiler"
     else:
@@ -930,7 +941,8 @@ def _subset(
         common = dict(
             time=report_time + pd.Timedelta(seconds=level.get("dt") or 0),
             report_time=report_time,
-            cycle_time=None,
+            # PrepBUFR cycle whose (-3 h, +3 h] window holds the report
+            cycle_time=(report_time - pd.Timedelta(hours=3)).ceil("6h"),
             pres=pressure,
             elev=height,
             level_cat=cat,
@@ -940,7 +952,8 @@ def _subset(
             report_lon=header["lon"] % 360 if header.get("lon") is not None else None,
             station=str(station) if station is not None else None,
             station_elev=header.get("station_elev"),
-            pressure_quality=None,
+            # Quality marks of 2 (not checked), as unchecked NNJA reports
+            pressure_quality=_NOT_CHECKED if pressure is not None else None,
         )
         common["class"] = family
         report_types = (None, None) if kind == "surface" and pressure is None else types
@@ -948,13 +961,22 @@ def _subset(
             if kind == "profiler" and "t" in variables:
                 continue
             row = dict(common, type=typ)
+            if kind == "surface" and "u" in variables:
+                # GDAS surface winds (280/281) carry no ZOB; consumers place them
+                # at station elevation + 10 m themselves.
+                row["elev"] = None
             for v in variables:
                 if values.get(v) is not None and np.isfinite(values[v]):
                     row[f"observation_{v}"] = values[v]
-                    row[f"quality_{v}"] = None
+                    row[f"quality_{v}"] = _NOT_CHECKED
             if any(f"observation_{v}" in row for v in variables):
                 rows.append(row)
     return rows
+
+
+def _saturation_vapor_pressure(temperature: float) -> float:
+    """NCEP's Tetens liquid-water saturation vapor pressure in Pa."""
+    return 610.78 * np.exp(17.269 * (temperature - 273.16) / (temperature - 35.86))
 
 
 def _values(level: dict[str, Any], pressure: float | None) -> dict[str, Any]:
@@ -974,7 +996,7 @@ def _values(level: dict[str, Any], pressure: float | None) -> dict[str, Any]:
         elif pressure is not None:
             vapor = None
             if td is not None and 150 <= td <= 350 and (t is None or td <= t + 0.5):
-                vapor = 611.2 * np.exp(17.67 * (td - 273.15) / (td - 29.65))
+                vapor = _saturation_vapor_pressure(td)
             elif (
                 td is None
                 and t is not None
@@ -982,7 +1004,7 @@ def _values(level: dict[str, Any], pressure: float | None) -> dict[str, Any]:
                 and rh is not None
                 and 0 <= rh <= 100
             ):
-                vapor = rh / 100 * 611.2 * np.exp(17.67 * (t - 273.15) / (t - 29.65))
+                vapor = rh / 100 * _saturation_vapor_pressure(t)
             if vapor is not None and 0 <= vapor < pressure:
                 values["q"] = 0.622 * vapor / (pressure - 0.378 * vapor)
     return values
