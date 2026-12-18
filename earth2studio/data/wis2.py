@@ -167,6 +167,20 @@ _TABLE_MIN_VERSION = {
 }
 
 
+def _qualified(descriptor: int, version: int) -> bool:
+    """Whether a top-level descriptor decodes as WMO v44 in this table version.
+
+    Sequences (F=3) and operators (F=2) need a qualified expansion. Element
+    descriptors (F=0) and replications (F=1) beside a qualified template, as in
+    NOAA moored-buoy (315008 + 004025/011043/...) or SMHI SYNOP (307080 +
+    011042) messages, only need a table version from 13 to 44.
+    """
+    if descriptor < 200000:
+        return 13 <= version <= 44
+    minimum = _TABLE_MIN_VERSION.get(descriptor)
+    return minimum is not None and minimum <= version <= 44
+
+
 def _public_address(host: str) -> None:
     """Reject non-public IP literals, including IPv4 mapped into IPv6."""
     address = ipaddress.ip_address(host)
@@ -282,11 +296,7 @@ def decode_wis2(path: str, templates: set[int] | None = None) -> list[dict[str, 
                     continue
                 _classification(descriptors)
                 version = message.master_table_version
-                if any(
-                    d not in _TABLE_MIN_VERSION
-                    or not _TABLE_MIN_VERSION[d] <= version <= 44
-                    for d in descriptors
-                ):
+                if any(not _qualified(d, version) for d in descriptors):
                     raise ValueError(
                         f"Unqualified BUFR master table version {version} for {sorted(descriptors)}"
                     )

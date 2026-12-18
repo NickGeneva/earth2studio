@@ -890,3 +890,25 @@ def test_wis2_index_pages_long_windows_in_chunks(monkeypatch):
     calls.clear()
     asyncio.run(source._index(None, lower, lower + pd.Timedelta(minutes=30)))
     assert calls == [(lower, lower + pd.Timedelta(minutes=30))]
+
+
+def test_wis2_elements_beside_qualified_template(tmp_path):
+    # NOAA NDBC moored buoy 46099 (us-noaa-nws, table v35): 315008 plus
+    # top-level 004025/007030/010051/011041/011043 and replications.
+    # Agrees with the GDAS 2026-12-18 06Z dump: 285.55 K, 1017.1 hPa.
+    path = tmp_path / "buoy.bufr"
+    path.write_bytes(
+        base64.b64decode(
+            "QlVGUgAAmAQAABYAAAkAAAAAARkZIwAH6gwSCAAAAAAvAAABgAcezwhFAB8ABBkKMwQZ"
+            "CwELAkMAHwAEGQsrCylEAB8BBBkEGQsBCwIAAEcAB9BGMSNPT0kgV0VTVFBPUlQgU0hF"
+            "TEYAAEH6sSRQ0Qb2FSViv/+e7//b4v///4Fv//3qB//////////////76kAAADc3Nzc="
+        )
+    )
+    mass, wind = WIS2Marine._decode(str(path))
+    assert (mass["type"], wind["type"], mass["station"]) == (180, 280, "4600099")
+    assert mass["observation_t"] == pytest.approx(285.55)
+    assert mass["observation_pres"] == mass["pres"] == 101710
+    assert mass["elev"] == 0 and wind["elev"] == pytest.approx(4.5)
+    assert mod._qualified(4025, 35) and mod._qualified(103000, 35)
+    assert not mod._qualified(4025, 45) and not mod._qualified(203014, 28)
+    assert not mod._qualified(307092, 31)
