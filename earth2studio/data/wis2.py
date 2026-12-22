@@ -75,9 +75,11 @@ except ImportError:
     OptionalDependencyFailure("data")
     earth2bufr = None  # type: ignore[assignment]
 
-# WMO Table B semantics, independent of decoder display names. In particular,
-# 010051 (MSLP) is deliberately absent: it is never station/level pressure.
+# WMO Table B semantics, independent of decoder display names. 010051 (MSLP) is
+# kept apart as ``mslp``: it is never land station/level pressure, but is the
+# pressure of a ship or buoy at sea level (see ``_subset``).
 _FIELDS = {
+    10051: "mslp",
     12001: "t",
     12101: "t",
     12003: "td",
@@ -129,6 +131,16 @@ _MAX_INDEX_BYTES = 16 * 1024 * 1024
 _INDEX_PAGE_SIZE = 500
 _INDEX_TIMEOUT = 120
 _MAX_INDEX_PAGES = 10000
+# Publication intervals longer than this are paged as concurrent chunks.
+_INDEX_CHUNK = pd.Timedelta(hours=1)
+_INDEX_CONCURRENCY = 4
+# Mesonet aggregators publishing under the synop topic. NCEP files mesonets as
+# MSONET (188/288), which HealDA does not read; WIS2 would label them land
+# SYNOP (181/281).
+_MESONET_CENTRES = frozenset({"us-noaa-synoptic"})
+# Payload media types that cannot hold BUFR (e.g. ECCC SWOB-ML XML, 45% of
+# conventional notifications), and placeholder links of metadata-only notices.
+_NON_BUFR_TYPES = ("xml", "json", "text/", "hdf5", "grib", "csv")
 # Recursive Table D expansions and Table B packing match WMO v44 from these
 # versions onward (ecCodes WMO tables 13--44). Older/newer tables are unqualified.
 _TABLE_MIN_VERSION = {
@@ -153,6 +165,20 @@ _TABLE_MIN_VERSION = {
     101000: 13,
     31001: 13,
 }
+
+
+def _qualified(descriptor: int, version: int) -> bool:
+    """Whether a top-level descriptor decodes as WMO v44 in this table version.
+
+    Sequences (F=3) and operators (F=2) need a qualified expansion. Element
+    descriptors (F=0) and replications (F=1) beside a qualified template, as in
+    NOAA moored-buoy (315008 + 004025/011043/...) or SMHI SYNOP (307080 +
+    011042) messages, only need a table version from 13 to 44.
+    """
+    if descriptor < 200000:
+        return 13 <= version <= 44
+    minimum = _TABLE_MIN_VERSION.get(descriptor)
+    return minimum is not None and minimum <= version <= 44
 
 
 def _public_address(host: str) -> None:
@@ -270,11 +296,7 @@ def decode_wis2(path: str, templates: set[int] | None = None) -> list[dict[str, 
                     continue
                 _classification(descriptors)
                 version = message.master_table_version
-                if any(
-                    d not in _TABLE_MIN_VERSION
-                    or not _TABLE_MIN_VERSION[d] <= version <= 44
-                    for d in descriptors
-                ):
+                if any(not _qualified(d, version) for d in descriptors):
                     raise ValueError(
                         f"Unqualified BUFR master table version {version} for {sorted(descriptors)}"
                     )
@@ -346,6 +368,17 @@ def _classification(templates: set[int]) -> tuple[str, tuple[int | None, int], s
             f"Unsupported or ambiguous BUFR templates: {sorted(templates)}"
         )
     return matches[0]
+
+
+def _standard_pressure(altitude: float) -> float:
+    """ICAO standard-atmosphere pressure (Pa) of a pressure altitude (m).
+
+    AMDAR reports flight level, a pressure altitude; NCEP derives aircraft POB
+    the same way.
+    """
+    if altitude <= 11000:
+        return 101325.0 * (1 - 2.25577e-5 * altitude) ** 5.25588
+    return 22632.06 * math.exp(-(altitude - 11000) / 6341.62)
 
 
 def _valid(value: Any, lower: float, upper: float) -> float | None:
@@ -460,6 +493,43 @@ def _report_levels(
     return header, levels
 
 
+# NCEP PrepBUFR holds at most 255 levels of a radiosonde report (the 2026-12-18
+# 06Z GDAS dump: median 253), while WIS2 BUFR TEMP carries every 1-2 s sample
+# (median 4,300 levels), which HealDA never saw at that density.
+_MAX_SOUNDING_LEVELS = 255
+# Extended vertical sounding significance (008042) bits kept when thinning:
+# surface, standard level, tropopause and maximum wind.
+_KEEP_SIGNIFICANCE = (1 << 17) | (1 << 16) | (1 << 15) | (1 << 14)
+
+
+def _thin_sounding(levels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Thin a high-resolution sounding to at most ``_MAX_SOUNDING_LEVELS``.
+
+    Keeps surface, standard, tropopause and maximum-wind levels, and fills the
+    rest with levels nearest an even grid in log pressure.
+    """
+    if len(levels) <= _MAX_SOUNDING_LEVELS:
+        return levels
+    keep = {
+        i
+        for i, level in enumerate(levels)
+        if int(_valid(level.get("significance"), 0, (1 << 18) - 2) or 0)
+        & _KEEP_SIGNIFICANCE
+    }
+    pressure = np.array(
+        [_valid(level.get("pres"), 1, 120000) or np.nan for level in levels]
+    )
+    valid = np.flatnonzero(np.isfinite(pressure))
+    room = _MAX_SOUNDING_LEVELS - len(keep)
+    if room > 0 and valid.size:
+        logp = np.log(pressure[valid])
+        grid = np.linspace(logp.max(), logp.min(), room)
+        order = np.argsort(logp)
+        nearest = np.searchsorted(logp[order], grid).clip(0, valid.size - 1)
+        keep.update(valid[order][nearest].tolist())
+    return [levels[i] for i in sorted(keep)]
+
+
 def _level_coords(
     level: dict[str, Any], report: dict[str, Any], kind: str
 ) -> dict[str, Any] | None:
@@ -480,6 +550,9 @@ def _level_coords(
         height = report["station_elev"]
     elif kind == "aircraft":
         height = _valid(level.get("geometric_altitude"), -500, 32000)
+        if pressure is None and height is not None:
+            # HealDA, like GSI, needs a pressure coordinate for every report
+            pressure = _standard_pressure(height)
     significance = int(_valid(level.get("significance"), 0, (1 << 18) - 2) or 0)
     surface = kind == "surface" or (
         kind == "sounding" and bool(significance & (1 << 17))
@@ -501,6 +574,8 @@ def _subset(
     """Normalize a report, then emit separate NNJA mass/wind rows for each level."""
     family, types, kind = _classification(templates)
     header, levels = _report_levels(entries, kind)
+    if kind == "sounding":
+        levels = _thin_sounding(levels)
     if not any(
         level.get(k) is not None
         for level in levels
@@ -520,9 +595,18 @@ def _subset(
     ) + pd.Timedelta(seconds=_valid(header.get("second"), 0, 60) or 0)
     report_lon = _valid(header.get("lon"), -180, 360)
     station_elev = _valid(header.get("station_elev"), -500, 9000)
+    if family == "SFCSHP":
+        # Ships and buoys sit at sea level: NCEP SFCSHP reports carry ELV 0 and
+        # take sea-level pressure as POB when no station pressure is reported.
+        if station_elev is None:
+            station_elev = 0.0
+        if header.get("pres") is None:
+            header["pres"] = _valid(header.get("mslp"), 85000, 110000)
     report = dict(
         report_time=report_time,
-        cycle_time=(report_time - pd.Timedelta(hours=3)).ceil("6h"),
+        # NCEP dump windows are [cycle - 3 h, cycle + 3 h): a report at the
+        # window boundary belongs to the later cycle, as in GDAS/NNJA PrepBUFR.
+        cycle_time=(report_time + pd.Timedelta(hours=3)).floor("6h"),
         report_lat=_valid(header.get("lat"), -90, 90),
         report_lon=report_lon % 360 if report_lon is not None else None,
         station=_station(header),
@@ -593,6 +677,57 @@ def _subset(
     return rows
 
 
+def _deduplicate(
+    table: pa.Table, published: np.ndarray, origin: np.ndarray
+) -> pa.Table:
+    """Keep each report level from the earliest-published product holding it.
+
+    A report reaches WIS2 from its publisher and again from GTS gateways (DWD,
+    JMA), each with its own data_id and payload. Copies are matched on station,
+    type, report and level times, pressure and the variables they hold, not on
+    heights or positions, which converted bulletins encode with less precision.
+    Rows of one product (``origin``, its data_id) are never merged: repeated
+    levels within a report, and versions selected for different request times,
+    stay. A sounding is thinned per product, so copies keep different levels;
+    each sounding is therefore taken whole from the product holding the most
+    levels (the earliest-published on ties).
+    """
+    if "class" in table.column_names:
+        sounding = table["class"].to_pandas().astype(str).eq("ADPUPA").to_numpy()
+        if sounding.any():
+            report = table.select(["station", "type", "report_time"]).to_pandas()
+            report = report[sounding]
+            report["origin"] = origin[sounding]
+            report["published"] = published[sounding]
+            size = report.groupby(list(report.columns[:4]), dropna=False).agg(
+                n=("published", "size"), published=("published", "min")
+            )
+            size = size.reset_index().sort_values(
+                ["n", "published", "origin"], ascending=[False, True, True]
+            )
+            best = size.drop_duplicates(["station", "type", "report_time"])
+            chosen = report.reset_index().merge(
+                best[["station", "type", "report_time", "origin"]], how="inner"
+            )["index"]
+            drop = sounding.copy()
+            drop[chosen.to_numpy()] = False
+            if drop.any():
+                keep_rows = np.flatnonzero(~drop)
+                table = table.take(pa.array(keep_rows))
+                published, origin = published[keep_rows], origin[keep_rows]
+    columns = ["station", "type", "report_time", "time", "pres"]
+    keys = table.select(columns).to_pandas()
+    keys["pres"] = keys["pres"].round(-1)
+    held = [n for n in table.column_names if n.startswith("observation_")]
+    for name in held:
+        keys[name] = table[name].is_valid().to_numpy(zero_copy_only=False)
+    group = keys.groupby(list(keys.columns), dropna=False, sort=False).ngroup()
+    order = np.lexsort((origin, published))
+    first = pd.Series(origin[order]).groupby(group.to_numpy()[order]).first()
+    keep = np.flatnonzero(origin == first.reindex(group.to_numpy()).to_numpy())
+    return table.take(pa.array(keep))
+
+
 def _utc(value: Any) -> pd.Timestamp:
     stamp = pd.Timestamp(value)
     if pd.isna(stamp):
@@ -617,6 +752,27 @@ def _notice_key(notice: dict[str, Any]) -> str:
     identity["id"] = notice.get("id")
     identity["cache_version"] = 2
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def _bufr_notice(notice: dict[str, Any]) -> bool:
+    """Whether a notice can carry a BUFR payload, judged before downloading it."""
+    if notice["properties"].get("content"):
+        return True
+    for link in notice.get("links", []):
+        if link.get("rel") not in ("canonical", "update") or not link.get("href"):
+            continue
+        media = (link.get("type") or "").lower()
+        if "http.codes" in link["href"]:
+            continue
+        if not any(kind in media for kind in _NON_BUFR_TYPES):
+            return True
+    return False
+
+
+def _centre(notice: dict[str, Any]) -> str:
+    """Publishing centre id from an ``origin/a/wis2/<centre>/...`` topic."""
+    parts = notice["properties"].get("topic", "").split("/")
+    return parts[3] if len(parts) > 3 else ""
 
 
 def _conventional(notice: dict[str, Any]) -> bool:
@@ -674,6 +830,7 @@ class _WIS2Base(ABC):
             np.timedelta64(-30, "m"),
             np.timedelta64(0, "m"),
         ),
+        include_mesonet: bool = False,
     ) -> None:
         self.time_tolerance = _bounds(time_tolerance)
         self.search_tolerance = _bounds(search_tolerance)
@@ -689,6 +846,7 @@ class _WIS2Base(ABC):
         if not np.isfinite(async_timeout) or async_timeout <= 0:
             raise ValueError("async_timeout must be finite and positive")
         self.topic, self.errors, self.verbose = topic, errors, verbose
+        self.include_mesonet = include_mesonet
         self.max_concurrent_downloads = async_workers
         self.async_timeout, self.retries = async_timeout, retries
         self._cache = cache
@@ -755,10 +913,13 @@ class _WIS2Base(ABC):
             else:
                 windows.append((lower, upper))
         pieces: list[tuple[None, pa.Table]] = []
+        published: list[np.ndarray] = []
+        origins: list[np.ndarray] = []
+        products: dict[Any, int] = {}
         async with _http_session(_INDEX_TIMEOUT) as client:
             notices = {}
             for lower, upper in windows:
-                for notice in await self._records(client, lower, upper):
+                for notice in await self._index(client, lower, upper):
                     notices[_notice_key(notice)] = notice
             latest = {}
             for notice in sorted(
@@ -786,7 +947,9 @@ class _WIS2Base(ABC):
             decoded_tasks: dict[str, asyncio.Task[list[dict[str, Any]]]] = {}
             seen: dict[str, set[int]] = {}
 
-            async def load(notice: dict[str, Any]) -> tuple[str, pa.Table] | None:
+            async def load(
+                notice: dict[str, Any],
+            ) -> tuple[str, pa.Table, pd.Timestamp, Any] | None:
                 try:
                     path = await self._payload(client, notice)
 
@@ -800,6 +963,9 @@ class _WIS2Base(ABC):
                             asyncio.to_thread(self._decode, str(path))
                         )
                     decoded = await decoded_tasks[digest]
+                    # Concurrent notices of this payload hold the task; a later one
+                    # decodes again rather than every payload staying in memory.
+                    decoded_tasks.pop(digest, None)
                     selected = seen.setdefault(digest, set())
                     indices = {
                         index
@@ -822,7 +988,13 @@ class _WIS2Base(ABC):
                         )
                     ]
                     table = pa.Table.from_pylist(rows, schema=wide)
-                    return digest, table
+                    props = notice["properties"]
+                    product = (
+                        (props.get("metadata_id"), props["data_id"])
+                        if props.get("data_id")
+                        else _notice_key(notice)
+                    )
+                    return digest, table, _utc(props["pubtime"]), product
                 except Exception as exc:
                     if self.errors == "raise":
                         raise
@@ -833,24 +1005,38 @@ class _WIS2Base(ABC):
                     )
                     return None
 
-            for start in range(0, len(records), self.max_concurrent_downloads):
-                tasks = [
-                    asyncio.create_task(load(n))
-                    for n in records[start : start + self.max_concurrent_downloads]
-                ]
-                group = asyncio.gather(*tasks, return_exceptions=True)
-                try:
-                    results = await asyncio.shield(group)
-                finally:
-                    await group
-                for result in results:
-                    if isinstance(result, BaseException):
-                        raise result
-                    if result is not None and result[1].num_rows:
-                        pieces.append((None, result[1]))
-                decoded_tasks.clear()
+            # A bounded pool rather than batches: a batch waits for its slowest
+            # publisher, which kept throughput near 3 payloads/s.
+            gate = asyncio.Semaphore(self.max_concurrent_downloads)
+
+            async def bounded(
+                notice: dict[str, Any],
+            ) -> tuple[str, pa.Table, pd.Timestamp, Any] | None:
+                async with gate:
+                    return await load(notice)
+
+            tasks = [asyncio.create_task(bounded(n)) for n in records]
+            group = asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                results = await asyncio.shield(group)
+            finally:
+                await group
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+                if result is not None and result[1].num_rows:
+                    pieces.append((None, result[1]))
+                    rows = result[1].num_rows
+                    published.append(np.full(rows, result[2].value, dtype=np.int64))
+                    product = products.setdefault(result[3], len(products))
+                    origins.append(np.full(rows, product, dtype=np.int64))
         if pieces:
-            pieces = [(None, pa.concat_tables([table for _, table in pieces]))]
+            table = _deduplicate(
+                pa.concat_tables([table for _, table in pieces]),
+                np.concatenate(published),
+                np.concatenate(origins),
+            )
+            pieces = [(None, table)]
         frame = assemble_frame(
             pieces,
             self._layout,
@@ -863,6 +1049,45 @@ class _WIS2Base(ABC):
         if self.verbose:
             logger.info(f"[{self.SOURCE_ID}] returned {len(frame)} rows")
         return frame
+
+    def _accept(self, notice: dict[str, Any]) -> bool:
+        """Family selection, minus payloads that cannot be BUFR and mesonets."""
+        topic = notice["properties"].get("topic", "")
+        return (
+            _bufr_notice(notice)
+            # GTS gateways serve recommended (WMO Res. 40) bulletins only to
+            # registered users: 80k notices of 03-12Z answered 401
+            and not ("-gts-to-wis2/" in topic and "/data/recommended/" in topic)
+            and (self.include_mesonet or _centre(notice) not in _MESONET_CENTRES)
+            and self._accept_notice(notice)
+        )
+
+    async def _index(
+        self, client: aiohttp.ClientSession, lower: pd.Timestamp, upper: pd.Timestamp
+    ) -> list[dict[str, Any]]:
+        """Page a publication interval, as concurrent chunks when it is long.
+
+        One notification-index page holds 500 notices, about 3 s per page, and
+        conventional topics publish about 170k notices an hour: paging a HealDA
+        48 h window in one sequence takes hours.
+        """
+        if upper - lower <= _INDEX_CHUNK:
+            return await self._records(client, lower, upper)
+        edges = [lower]
+        while edges[-1] + _INDEX_CHUNK < upper:
+            edges.append(edges[-1] + _INDEX_CHUNK)
+        # Closed chunks [a, b - 1 us] tile [lower, upper] without repeats
+        bounds = [
+            (a, b - pd.Timedelta(microseconds=1)) for a, b in zip(edges, edges[1:])
+        ] + [(edges[-1], upper)]
+        gate = asyncio.Semaphore(_INDEX_CONCURRENCY)
+
+        async def chunk(a: pd.Timestamp, b: pd.Timestamp) -> list[dict[str, Any]]:
+            async with gate:
+                return await self._records(client, a, b)
+
+        parts = await asyncio.gather(*(chunk(a, b) for a, b in bounds))
+        return [notice for part in parts for notice in part]
 
     async def _records(
         self, client: aiohttp.ClientSession, lower: pd.Timestamp, upper: pd.Timestamp
@@ -952,7 +1177,7 @@ class _WIS2Base(ABC):
                             "WIS2 index did not honor publication bounds/order"
                         )
                     previous = stamp
-                    if start <= stamp <= end and self._accept_notice(notice):
+                    if start <= stamp <= end and self._accept(notice):
                         records[_notice_key(notice)] = notice
                 count += len(features)
                 links = [
@@ -1121,6 +1346,18 @@ class WIS2Synop(_WIS2Base):
         extra padding. Accepts a timedelta or pair, e.g. (timedelta(hours=-1),
         timedelta(minutes=15)); future bounds are capped at now. Widen this window
         to include late publications without widening the observation window.
+        Its upper bound is a data cutoff: (-3 h, 2 h 45 min) around a cycle
+        returns what had been published by T + 2 h 45 min, like the GFS dump.
+        The Global Replay keeps about one day of notifications.
+    include_mesonet : bool, optional
+        Also read mesonet aggregators publishing under the synop topic
+        (``us-noaa-synoptic``), default False. NCEP files these as MSONET, not
+        as land SYNOP.
+
+    Note
+    ----
+    A report published by several products (its centre and GTS gateways) is
+    returned once, from the earliest publication.
 
     Badges
     ------
@@ -1183,6 +1420,18 @@ class WIS2Marine(_WIS2Base):
         extra padding. Accepts a timedelta or pair, e.g. (timedelta(hours=-1),
         timedelta(minutes=15)); future bounds are capped at now. Widen this window
         to include late publications without widening the observation window.
+        Its upper bound is a data cutoff: (-3 h, 2 h 45 min) around a cycle
+        returns what had been published by T + 2 h 45 min, like the GFS dump.
+        The Global Replay keeps about one day of notifications.
+    include_mesonet : bool, optional
+        Also read mesonet aggregators publishing under the synop topic
+        (``us-noaa-synoptic``), default False. NCEP files these as MSONET, not
+        as land SYNOP.
+
+    Note
+    ----
+    A report published by several products (its centre and GTS gateways) is
+    returned once, from the earliest publication.
 
     Badges
     ------
@@ -1242,6 +1491,18 @@ class WIS2Temp(_WIS2Base):
         extra padding. Accepts a timedelta or pair, e.g. (timedelta(hours=-1),
         timedelta(minutes=15)); future bounds are capped at now. Widen this window
         to include late publications without widening the observation window.
+        Its upper bound is a data cutoff: (-3 h, 2 h 45 min) around a cycle
+        returns what had been published by T + 2 h 45 min, like the GFS dump.
+        The Global Replay keeps about one day of notifications.
+    include_mesonet : bool, optional
+        Also read mesonet aggregators publishing under the synop topic
+        (``us-noaa-synoptic``), default False. NCEP files these as MSONET, not
+        as land SYNOP.
+
+    Note
+    ----
+    A report published by several products (its centre and GTS gateways) is
+    returned once, from the earliest publication.
 
     Badges
     ------
@@ -1301,6 +1562,18 @@ class WIS2ObsConv(_WIS2Base):
         extra padding. Accepts a timedelta or pair, e.g. (timedelta(hours=-1),
         timedelta(minutes=15)); future bounds are capped at now. Widen this window
         to include late publications without widening the observation window.
+        Its upper bound is a data cutoff: (-3 h, 2 h 45 min) around a cycle
+        returns what had been published by T + 2 h 45 min, like the GFS dump.
+        The Global Replay keeps about one day of notifications.
+    include_mesonet : bool, optional
+        Also read mesonet aggregators publishing under the synop topic
+        (``us-noaa-synoptic``), default False. NCEP files these as MSONET, not
+        as land SYNOP.
+
+    Note
+    ----
+    A report published by several products (its centre and GTS gateways) is
+    returned once, from the earliest publication.
 
     Badges
     ------

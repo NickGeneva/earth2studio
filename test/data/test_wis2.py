@@ -117,7 +117,8 @@ def test_surface_pressure_height_and_primary_observations():
     assert pressure["observation_pres"] == wind["pres"] == 99000
     assert wind["observation_u"] == pytest.approx(5)
     assert "observation_u" not in mass and "observation_t" not in wind
-    assert mass["cycle_time"] == pd.Timestamp("2026-11-30 12:00")
+    # 15Z opens the 18Z dump window [15Z, 21Z), as in NCEP PrepBUFR
+    assert mass["cycle_time"] == pd.Timestamp("2026-11-30 18:00")
     assert mass["station"] == "12345"
     assert mass["pressure_quality"] is None
     assert pressure["pressure_quality"] == mass["quality_q"] == wind["quality_u"] == 2
@@ -127,6 +128,38 @@ def test_surface_pressure_height_and_primary_observations():
     )
     assert "observation_q" not in missing_pressure[0]
     assert "observation_pres" not in missing_pressure[0]
+
+
+@pytest.mark.parametrize(
+    "hour, minute, cycle",
+    [(2, 59, "00:00"), (3, 0, "06:00"), (8, 59, "06:00"), (9, 0, "12:00")],
+)
+def test_cycle_time_follows_ncep_dump_window(hour, minute, cycle):
+    # GDAS/NNJA cycle C holds reports in [C - 3 h, C + 3 h)
+    entries = [
+        (c, hour if c == 4004 else minute if c == 4005 else v) for c, v in _HEADER
+    ] + [(10004, 99000), (12101, 290)]
+    rows = _subset({307080}, entries)
+    assert rows and all(
+        r["cycle_time"] == pd.Timestamp(f"2026-11-30 {cycle}") for r in rows
+    )
+
+
+def test_marine_sea_level_pressure_and_elevation():
+    header = [(c, v) for c, v in _HEADER if c != 7030]
+    entries = header + [(10051, 101200), (12101, 285), (11001, 180), (11002, 7)]
+    mass, wind = _subset({308009}, entries)
+    assert (mass["type"], wind["type"]) == (180, 280)
+    # Sea-level pressure is a ship's POB and the station sits at ELV 0
+    assert mass["pres"] == wind["pres"] == 101200
+    assert mass["observation_pres"] == 101200 and mass["pressure_quality"] == 2
+    assert mass["station_elev"] == mass["elev"] == 0
+    # Reported station pressure wins over sea-level pressure
+    rows = _subset({308009}, entries + [(10004, 100900)])
+    assert {r["pres"] for r in rows} == {100900}
+    # Land stations never take sea-level pressure as station pressure
+    land = _subset({307080}, _HEADER + [(10051, 101200), (12101, 285)])
+    assert all(r["pres"] is None for r in land)
 
 
 def test_nested_temp_retains_level_drift_and_time():
@@ -199,7 +232,10 @@ def test_qualified_aircraft_and_profiler_only(tmp_path):
         {311001}, _HEADER + [(7002, 9000), (12001, 240), (11001, 270), (11002, 40)]
     )
     assert [r["type"] for r in aircraft] == [131, 231]
-    assert all(r["pres"] is None and r["pressure_quality"] is None for r in aircraft)
+    # Flight level is a pressure altitude: POB from the ICAO standard atmosphere
+    assert all(r["pres"] == pytest.approx(30742, abs=5) for r in aircraft)
+    assert all(r["pressure_quality"] == 2 for r in aircraft)
+    assert all("observation_pres" not in r for r in aircraft)
     entries = _HEADER + [(2003, 6), (7007, 150), (11001, 90), (11002, 5)]
     profiler = _subset({321022}, entries)
     assert len(profiler) == 1 and profiler[0]["type"] == 223
@@ -725,7 +761,9 @@ def test_wis2_real_table_version_and_buoy_heights(tmp_path):
     assert temperature["elev"] == 2.5
     assert temperature["pressure_quality"] is None
     assert pressure["observation_pres"] == 101100
-    assert pressure["elev"] is None and pressure["pressure_quality"] == 2
+    # No barometer height: the buoy's sea-level station elevation (HealDA drops
+    # rows without a height)
+    assert pressure["elev"] == 0 and pressure["pressure_quality"] == 2
     assert wind["observation_u"] == pytest.approx(3.4)
     assert wind["elev"] == 4.5
 
@@ -784,3 +822,156 @@ async def test_wis2_cancel_drains_decoder(replay, monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
     assert not cache.exists()
+
+
+def test_wis2_merges_gateway_copies_keeping_earliest(replay):
+    # The same SYNOP from its publisher and, later, a GTS gateway bulletin
+    native = _notice("native", -20, "native-report")
+    gateway = _notice("gateway", -5, "gts-bulletin")
+    replay.routes[native["links"][0]["href"]] = _surface(288)
+    replay.routes[gateway["links"][0]["href"]] = _surface(288.5)
+    replay.routes[WIS2ObsConv.BASE_URL] = _page([native, gateway])
+    frame = WIS2ObsConv(cache=False, verbose=False)(TIME, ["t", "u"])
+    assert frame["observation_t"].dropna().tolist() == [288]
+    assert frame["observation_u"].notna().sum() == 1
+    # A different report of the same station is not a copy
+    later = _notice("later", -5, "gts-bulletin")
+    payload = json.loads(_surface(290))
+    payload[0][1] = [
+        (c, {4004: 11, 4005: 50}.get(c, v)) for c, v in payload[0][1]
+    ]  # 11:50, ten minutes before the other report
+    replay.routes[later["links"][0]["href"]] = json.dumps(payload).encode()
+    replay.routes[WIS2ObsConv.BASE_URL] = _page([native, later])
+    source = WIS2ObsConv(
+        cache=False, verbose=False, time_tolerance=(timedelta(hours=-1), timedelta(0))
+    )
+    assert sorted(source(TIME, "t")["observation_t"].tolist()) == [288, 290]
+
+
+def test_wis2_skips_non_bufr_and_mesonet_notices():
+    def notice(topic, **link):
+        return {
+            "properties": {"topic": f"origin/a/wis2/{topic}", "pubtime": "x"},
+            "links": [{"rel": "canonical", "href": "https://p.test/a", **link}],
+        }
+
+    synop = "data/core/weather/surface-based-observations/synop"
+    assert mod._bufr_notice(notice("x/" + synop))
+    assert mod._bufr_notice(notice("x/" + synop, type="application/octet-stream"))
+    assert mod._bufr_notice(notice("x/" + synop, type="application/bufr"))
+    assert not mod._bufr_notice(notice("ca-eccc-msc/x", type="application/xml"))
+    assert not mod._bufr_notice(notice("x/y", href="https://http.codes/204"))
+    embedded = notice("x/y", type="application/xml")
+    embedded["properties"]["content"] = {"encoding": "base64", "value": "QlVGUg=="}
+    assert mod._bufr_notice(embedded)
+    mesonet = notice("us-noaa-synoptic/" + synop, type="application/bufr")
+    assert not WIS2Synop()._accept(mesonet)
+    assert WIS2Synop(include_mesonet=True)._accept(mesonet)
+    assert WIS2Synop()._accept(notice("fr-meteofrance/" + synop))
+    gts = notice("de-dwd-gts-to-wis2/data/recommended/I/S/M/D/01/EDZW")
+    gts["properties"]["gts"] = {"ttaaii": "ISMD01"}
+    assert not WIS2Synop()._accept(gts)
+    gts["properties"]["topic"] = gts["properties"]["topic"].replace(
+        "recommended", "core"
+    )
+    assert WIS2Synop()._accept(gts)
+
+
+def test_wis2_index_pages_long_windows_in_chunks(monkeypatch):
+    calls = []
+
+    async def records(self, client, lower, upper):
+        calls.append((lower, upper))
+        return [{"id": str(lower)}]
+
+    monkeypatch.setattr(mod._WIS2Base, "_records", records)
+    source = WIS2ObsConv(verbose=False)
+    lower = pd.Timestamp(TIME)
+    upper = lower + pd.Timedelta(minutes=150)
+    found = asyncio.run(source._index(None, lower, upper))
+    assert len(found) == len(calls) == 3
+    calls.sort()
+    assert calls[0][0] == lower and calls[-1][1] == upper
+    for (_, end), (start, _) in zip(calls, calls[1:]):
+        assert start - end == pd.Timedelta(microseconds=1)
+    calls.clear()
+    asyncio.run(source._index(None, lower, lower + pd.Timedelta(minutes=30)))
+    assert calls == [(lower, lower + pd.Timedelta(minutes=30))]
+
+
+def test_wis2_elements_beside_qualified_template(tmp_path):
+    # NOAA NDBC moored buoy 46099 (us-noaa-nws, table v35): 315008 plus
+    # top-level 004025/007030/010051/011041/011043 and replications.
+    # Agrees with the GDAS 2026-12-18 06Z dump: 285.55 K, 1017.1 hPa.
+    path = tmp_path / "buoy.bufr"
+    path.write_bytes(
+        base64.b64decode(
+            "QlVGUgAAmAQAABYAAAkAAAAAARkZIwAH6gwSCAAAAAAvAAABgAcezwhFAB8ABBkKMwQZ"
+            "CwELAkMAHwAEGQsrCylEAB8BBBkEGQsBCwIAAEcAB9BGMSNPT0kgV0VTVFBPUlQgU0hF"
+            "TEYAAEH6sSRQ0Qb2FSViv/+e7//b4v///4Fv//3qB//////////////76kAAADc3Nzc="
+        )
+    )
+    mass, wind = WIS2Marine._decode(str(path))
+    assert (mass["type"], wind["type"], mass["station"]) == (180, 280, "4600099")
+    assert mass["observation_t"] == pytest.approx(285.55)
+    assert mass["observation_pres"] == mass["pres"] == 101710
+    assert mass["elev"] == 0 and wind["elev"] == pytest.approx(4.5)
+    assert mod._qualified(4025, 35) and mod._qualified(103000, 35)
+    assert not mod._qualified(4025, 45) and not mod._qualified(203014, 28)
+    assert not mod._qualified(307092, 31)
+
+
+def test_high_resolution_sounding_is_thinned_like_prepbufr():
+    def level(p, sig):
+        return [(8042, sig), (7004, p), (10009, 1000), (12101, 250)]
+
+    pressures = np.linspace(100000, 1000, 2000).round()
+    entries = list(_HEADER)
+    for i, p in enumerate(pressures):
+        sig = (1 << 17) if i == 0 else (1 << 16) if p == 50000 else 0
+        entries += level(p, sig)
+    entries += level(50000, 1 << 16)  # standard level off the even grid
+    rows = _subset({309052}, entries)
+    mass = [r for r in rows if r["type"] == 120]
+    assert len(mass) <= mod._MAX_SOUNDING_LEVELS
+    kept = {r["pres"] for r in mass}
+    assert {100000, 1000, 50000} <= kept
+    assert any(r["level_cat"] == 0 for r in mass)
+    # Ordinary soundings are untouched
+    short = _subset({309052}, _HEADER + level(85000, 0) + level(50000, 0))
+    assert len(short) == 2
+
+
+def test_sounding_copies_are_not_merged_across_thinnings():
+    # Two products of one ascent, thinned to different levels, and a SYNOP
+    def rows(cls, kind, station, pres, t):
+        n = len(pres)
+        return {
+            "station": [station] * n,
+            "type": [kind] * n,
+            "class": [cls] * n,
+            "report_time": [pd.Timestamp("2026-01-01T11:00")] * n,
+            "time": [pd.Timestamp("2026-01-01T11:00")] * n,
+            "pres": pres,
+            "observation_t": [t] * n,
+        }
+
+    parts = [
+        rows("ADPUPA", 120, "10393", [90000.0, 70000.0, 50000.0], 250.0),
+        rows("ADPUPA", 120, "10393", [95000.0, 80000.0, 60000.0, 40000.0], 251.0),
+        rows("ADPSFC", 181, "10393", [99000.0], 280.0),
+    ]
+    table = pa.concat_tables([pa.table(p) for p in parts])
+    published = np.array([1, 1, 1, 2, 2, 2, 2, 1])
+    origin = np.array([0, 0, 0, 1, 1, 1, 1, 0])
+    kept = mod._deduplicate(table, published, origin).to_pandas()
+    sonde = kept[kept["type"] == 120]
+    assert sorted(sonde["pres"]) == [40000.0, 60000.0, 80000.0, 95000.0]
+    assert (kept["type"] == 181).sum() == 1
+    # Equal sizes: the earliest-published product wins
+    late = rows("ADPUPA", 120, "10393", [85000.0, 65000.0, 45000.0], 252.0)
+    table = pa.concat_tables([pa.table(parts[0]), pa.table(late)])
+    kept = mod._deduplicate(
+        table, np.array([3, 3, 3, 5, 5, 5]), np.array([0, 0, 0, 1, 1, 1])
+    )
+    assert kept["observation_t"].to_pylist() == [250.0] * 3
