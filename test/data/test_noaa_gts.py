@@ -172,7 +172,7 @@ def test_noaa_gts_call_mock(tmp_path, monkeypatch, decoded_batches, layout, cach
                     ),
                     dict(
                         B004086=1800,
-                        B008042=0,
+                        B008042=1 << 13,
                         B007004=80000.0,
                         B012101=temperature - 20,
                         B013001=0.003,
@@ -199,15 +199,21 @@ def test_noaa_gts_call_mock(tmp_path, monkeypatch, decoded_batches, layout, cach
     assert result.attrs == {"source": source.SOURCE_ID}
     assert len(result) == (18 if layout == "long" else 8)
     assert set(result.station) == {"01023", "02045"}
-    assert result.cycle_time.isna().all() and result.pressure_quality.isna().all()
+    # TIME is a cycle; reports within (-3 h, +3 h] belong to it
+    assert (result.cycle_time == TIME).all()
+    assert (result.pressure_quality == 2).all()
     if layout == "long":
         temperatures = result[result.variable == "t"]
-        assert result.quality.isna().all()
+        assert (result.quality == 2).all()
         assert set(result.variable) == set(VARIABLES)
         values = temperatures.observation.tolist()
     else:
         temperatures = result[result.observation_t.notna()]
-        assert result.quality_t.isna().all()
+        assert (temperatures.quality_t == 2).all()
+        for v in VARIABLES:
+            observed = result[f"observation_{v}"].notna()
+            assert (result.loc[observed, f"quality_{v}"] == 2).all()
+            assert result.loc[~observed, f"quality_{v}"].isna().all()
         values = temperatures.observation_t.tolist()
     assert sorted(values) == [260.0, 265.0, 280.0, 285.0]
     assert set(
@@ -327,6 +333,150 @@ def test_noaa_gts_call_mock_types(decoded_batches, template, pressure, expected)
         rows[0]["class"]
         == {315009: "SFCSHP", 307080: "ADPSFC", 321022: "PROFLR"}[template]
     )
+
+
+@pytest.mark.parametrize(
+    "template,hour,expected",
+    [
+        (309052, 12, (120, 220)),
+        (309057, 12, (120, 220)),
+        (309056, 12, (132, 232)),
+        (311010, 15, (131, 231)),
+        (311001, 9, (131, 231)),
+    ],
+)
+def test_noaa_gts_call_mock_healda_types(decoded_batches, template, hour, expected):
+    if template in (311001, 311010):
+        fields = dict(
+            B001008="EU1234",
+            B007010=10000.0,
+            B012101=230.0,
+            B011001=270.0,
+            B011002=10.0,
+        )
+    else:
+        fields = dict(
+            B001011="SONDE",
+            levels=[
+                dict(B008042=1 << 16, B007004=50000.0, B010009=5500.0, B012101=250.0),
+                dict(B008042=1 << 16, B007004=50000.0, B011001=90.0, B011002=5.0),
+            ],
+        )
+    path = decoded_batches(template, [{**report(**fields), "B004004": hour}])
+    rows = NOAAGTSObsConv(errors="raise")._decode(path)
+    assert {row["type"] for row in rows} == set(expected)
+    # Reports at cycle + 3 h stay in the cycle, at cycle - 3 h in the previous one
+    cycle = {12: TIME, 15: TIME, 9: TIME - timedelta(hours=6)}[hour]
+    assert all(row["cycle_time"] == cycle for row in rows)
+    assert all(
+        row[f"quality_{v}"] == 2
+        for row in rows
+        for v in VARIABLES
+        if f"observation_{v}" in row
+    )
+    if template in (311001, 311010):
+        wind = next(row for row in rows if row["type"] == 231)
+        assert wind["observation_u"] == pytest.approx(10.0)
+        assert wind["observation_v"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_noaa_gts_call_mock_surface_conventions(decoded_batches):
+    path = decoded_batches(
+        307080,
+        [
+            report(
+                B001001=72,
+                B001002=403,
+                B007030=88.0,
+                B010004=100000.0,
+                B012101=293.15,
+                B012103=283.15,
+                B011001=180.0,
+                B011002=4.0,
+            )
+        ],
+    )
+    rows = NOAAGTSObsConv(errors="raise")._decode(path)
+    mass = next(row for row in rows if row["type"] == 181)
+    wind = next(row for row in rows if row["type"] == 281)
+    assert mass["station"] == wind["station"] == "72403"
+    # Surface mass reports carry ZOB = station elevation; winds carry none (GDAS)
+    assert mass["elev"] == mass["station_elev"] == 88.0
+    assert wind["elev"] is None and wind["station_elev"] == 88.0
+    assert mass["pressure_quality"] == wind["pressure_quality"] == 2
+    # NCEP Tetens saturation over water at the dew point and station pressure
+    vapor = 610.78 * np.exp(17.269 * (283.15 - 273.16) / (283.15 - 35.86))
+    assert mass["observation_q"] == pytest.approx(0.622 * vapor / (1e5 - 0.378 * vapor))
+    assert wind["observation_v"] == pytest.approx(4.0)
+
+
+def test_noaa_gts_call_mock_sounding_levels(decoded_batches):
+    level = dict(B010009=1500.0, B012101=280.0, B011001=270.0, B011002=10.0)
+    path = decoded_batches(
+        309052,
+        [
+            report(
+                B001001=10,
+                B001002=393,
+                levels=[
+                    dict(B008042=1 << 16, B007004=85000.0, **level),
+                    # High-resolution samples without significance are thinned
+                    dict(B008042=0, B007004=84900.0, **level),
+                    dict(B008042=1 << 13, B007004=84000.0, **level),
+                ],
+            )
+        ],
+    )
+    rows = NOAAGTSObsConv(errors="raise")._decode(path)
+    assert sorted({row["pres"] for row in rows}) == [84000.0, 85000.0]
+    mass = [row for row in rows if row["type"] == 120]
+    wind = [row for row in rows if row["type"] == 220]
+    assert len(mass) == len(wind) == 2
+    # Radiosonde mass levels keep their height, winds have none (PrepBUFR)
+    assert all(row["elev"] == 1500.0 for row in mass)
+    assert all(row["elev"] is None for row in wind)
+    assert [row["level_cat"] for row in mass] == [1, None]
+
+
+@pytest.mark.parametrize(
+    "error,decoded",
+    [("Invalid IA5 byte 0x00", True), ("BUFR decode read 37 bits beyond", False)],
+)
+def test_noaa_gts_call_mock_ia5(decoded_batches, monkeypatch, error, decoded):
+    path = decoded_batches(
+        307080, [report(B001001=10, B001002=393, B010004=1e5, B012101=280.0)]
+    )
+    opened = module.earth2bufr.open_bufr
+    calls = []
+
+    def strict_ia5(selected, strict):
+        calls.append(strict)
+        if strict:
+            raise ValueError(f"Source BUFR message 0: {error} in strict mode")
+        return opened(selected, strict=True)
+
+    monkeypatch.setattr(module.earth2bufr, "open_bufr", strict_ia5)
+    if decoded:
+        rows = NOAAGTSObsConv(errors="raise")._decode(path)
+        assert calls == [True, False]
+        assert [row["station"] for row in rows] == ["10393"]
+    else:
+        with pytest.raises(ValueError, match="beyond"):
+            NOAAGTSObsConv(errors="raise")._decode(path)
+        assert calls == [True]
+
+
+def test_noaa_gts_call_mock_marine_elevation(decoded_batches):
+    path = decoded_batches(
+        315009,
+        [report(B001087=6200086.0, B010004=101000.0, B012101=285.0, B011003=3.0)],
+    )
+    rows = NOAAGTSObsConv(errors="raise")._decode(path)
+    mass = next(row for row in rows if row["type"] == 180)
+    wind = next(row for row in rows if row["type"] == 280)
+    # Without a reported platform height, marine reports sit at sea level
+    assert mass["station_elev"] == wind["station_elev"] == mass["elev"] == 0.0
+    assert wind["elev"] is None
 
 
 def test_noaa_gts_call_mock_receipts(tmp_path, monkeypatch):
